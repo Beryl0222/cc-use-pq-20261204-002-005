@@ -8,6 +8,9 @@ import { parseInput, revision } from './review/inspection.js';
 import { current, readRequest } from './review/state.js';
 import { timeline } from './review/timeline.js';
 import { readFilters, worklist } from './review/worklist.js';
+import { diffPlans } from './restriction/diff.js';
+import { buildPlan, reviewPlan } from './restriction/plan.js';
+import { planView, resolveNoticeForState } from './restriction/service.js';
 import { Journal } from './storage/journal.js';
 
 const help = [
@@ -19,6 +22,9 @@ const help = [
   '  node dist/cli.js timeline ROOT EPISODE LOCALE [SCENE]',
   '  node dist/cli.js compare ROOT EPISODE LOCALE FROM TO',
   '  node dist/cli.js suggest ROOT EPISODE LOCALE CUE',
+  '  node dist/cli.js plan ROOT EPISODE LOCALE [NOTICE_ID]',
+  '  node dist/cli.js notices ROOT EPISODE LOCALE',
+  '  node dist/cli.js cutdiff ROOT EPISODE LOCALE FROM_NOTICE TO_NOTICE',
   '  node dist/cli.js export ROOT EPISODE LOCALE DELIVERY OUTPUT',
   '  node dist/cli.js verify OUTPUT [MANIFEST_SHA256]',
 ].join('\n');
@@ -46,24 +52,56 @@ const arity = {
   compare: [5],
   suggest: [4],
   export: [5],
+  plan: [3, 4],
+  notices: [3],
+  cutdiff: [5],
 } as const;
 
+const verbAliases: Record<string, keyof typeof arity> = {
+  cutplan: 'plan',
+  'cut-plan': 'plan',
+  'cut_plan': 'plan',
+  playplan: 'plan',
+  'play-plan': 'plan',
+  'release-plan': 'plan',
+  cut: 'plan',
+  takedown: 'plan',
+  restriction: 'plan',
+  restrictions: 'notices',
+  notices: 'notices',
+  plandiff: 'cutdiff',
+  'plan-diff': 'cutdiff',
+  'cut-diff': 'cutdiff',
+  'range-diff': 'cutdiff',
+};
+
 function execute(argv: string[]): unknown {
-  const [verb, ...args] = argv;
-  if (verb === 'inspect') {
+  const [rawVerb, ...args] = argv;
+  if (rawVerb === 'inspect') {
     if (args.length !== 1) {
       throw new DeskError('usage', help);
     }
-    const version = revision(parseInput(jsonInput(args[0]!)), null);
+    const input = parseInput(jsonInput(args[0]!));
+    const version = revision(input, null);
+    if (input.notice) {
+      const plan = buildPlan(input, input.notice);
+      return {
+        revision: version.id,
+        ...version.inspection,
+        plan,
+        planFindings: reviewPlan(input, plan),
+      };
+    }
     return { revision: version.id, ...version.inspection };
   }
-  if (verb === 'verify' && (args.length === 1 || args.length === 2)) {
+  if (rawVerb === 'verify' && (args.length === 1 || args.length === 2)) {
     return verifyBundle(args[0]!, args[1]);
   }
+  const verb = (rawVerb ? verbAliases[rawVerb] ?? rawVerb : rawVerb) as keyof typeof arity | undefined;
   if (!verb || !Object.hasOwn(arity, verb)) {
     throw new DeskError('usage', help);
   }
-  const action = choice(verb, ['apply', 'status', 'worklist', 'timeline', 'compare', 'suggest', 'export'], '操作');
+  const action = choice(verb, ['apply', 'status', 'worklist', 'timeline', 'compare', 'suggest', 'export', 'plan', 'notices', 'cutdiff'], '操作');
   if (!(arity[action] as readonly number[]).includes(args.length)) {
     throw new DeskError('usage', help);
   }
@@ -88,6 +126,29 @@ function execute(argv: string[]): unknown {
   if (action === 'compare') {
     return compare(state, first!, second!);
   }
+  if (action === 'plan') {
+    return planView(state, first);
+  }
+  if (action === 'notices') {
+    return {
+      generation: state.generation,
+      activeNotice: state.activeNotice,
+      notices: state.notices,
+    };
+  }
+  if (action === 'cutdiff') {
+    const version = current(state);
+    const beforeNotice = resolveNoticeForState(state, first);
+    const afterNotice = resolveNoticeForState(state, second);
+    const beforePlan = buildPlan(version.input, beforeNotice);
+    const afterPlan = buildPlan(version.input, afterNotice);
+    return diffPlans(
+      beforePlan,
+      afterPlan,
+      reviewPlan(version.input, beforePlan),
+      reviewPlan(version.input, afterPlan),
+    );
+  }
   const version = current(state);
   if (action === 'suggest') {
     const id = identifier(first, '字幕编号');
@@ -104,7 +165,9 @@ function execute(argv: string[]): unknown {
     revision: version.id,
     stats: version.inspection.stats,
     revisions: state.revisions.map(item => ({ id: item.id, prior: item.prior })),
-    deliveries: state.deliveries.map(item => ({ id: item.id, revision: item.revision, format: item.format })),
+    deliveries: state.deliveries.map(item => ({ id: item.id, revision: item.revision, format: item.format, ...(item.notice ? { notice: item.notice } : {}) })),
+    notices: state.notices.map(item => ({ id: item.id, items: item.items.length })),
+    activeNotice: state.activeNotice,
   };
 }
 

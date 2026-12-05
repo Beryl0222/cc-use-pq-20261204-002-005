@@ -11,7 +11,20 @@ export type FindingCode =
   | 'short_visibility'
   | 'long_visibility'
   | 'missing_term'
-  | 'forbidden_term';
+  | 'forbidden_term'
+  | 'coverage_unproven'
+  | 'rebreak_required'
+  | 'retranslate_required'
+  | 'playable_gap';
+
+/** 审核证据允许嵌套的结构化数据（时间对、断句建议、切口等）。 */
+export type EvidenceValue =
+  | string
+  | number
+  | boolean
+  | null
+  | EvidenceValue[]
+  | { [key: string]: EvidenceValue };
 
 export interface FindingInput {
   code: FindingCode;
@@ -19,7 +32,7 @@ export interface FindingInput {
   scene: string | null;
   cues: string[];
   utterances: string[];
-  evidence: Record<string, string | number | string[] | number[]>;
+  evidence: Record<string, EvidenceValue>;
   message: string;
 }
 

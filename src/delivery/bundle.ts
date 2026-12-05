@@ -44,6 +44,17 @@ export function bundle(state: DeskState, id: string): Bundle {
       decisions: release.decisions,
     }) + '\n'],
   ]);
+  if (release.plan && release.notice) {
+    files.set('plan.json', canonical({
+      schema: 1,
+      episode: state.episode,
+      locale: state.locale,
+      revision: revision.id,
+      delivery: release.id,
+      notice: release.notice,
+      plan: release.plan,
+    }) + '\n');
+  }
   const manifest: Manifest = {
     schema: 1,
     episode: state.episode,

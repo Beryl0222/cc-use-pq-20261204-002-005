@@ -5,6 +5,7 @@ import { current, type Decision, type DeskState } from './state.js';
 export const FINDING_CODES = [
   'missing_cue', 'unmatched_cue', 'weak_alignment', 'too_many_lines', 'line_too_wide',
   'fast_reading', 'short_visibility', 'long_visibility', 'missing_term', 'forbidden_term',
+  'coverage_unproven', 'rebreak_required', 'retranslate_required', 'playable_gap',
 ] as const satisfies readonly FindingCode[];
 
 type Status = 'open' | 'waived';

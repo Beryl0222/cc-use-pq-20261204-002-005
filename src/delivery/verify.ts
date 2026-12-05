@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { canonical, DeskError, exactKeys, fields, fileSha, identifier, integer, language, list, sha } from '../episode/inputs.js';
 import { parseSrt } from '../episode/track.js';
 import type { Manifest } from './bundle.js';
+import { checkPlanArtifact, parsePlanArtifact, type VerifiedPlan } from '../restriction/verify-plan.js';
 
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 
@@ -50,9 +51,13 @@ function readManifest(content: string): Manifest {
   }
   const data = fields(root.files, '发行文件');
   const names = Object.keys(data);
-  if (names.length !== 2 || !names.includes('inspection.json')
-      || !names.some(name => name === 'subtitles.vtt' || name === 'subtitles.srt')) {
-    throw new DeskError('release_files', '发行清单须包含一份字幕和对应的审核报告');
+  const hasPlan = names.includes('plan.json');
+  if ((names.length !== 2 && names.length !== 3)
+      || !names.includes('inspection.json')
+      || !names.some(name => name === 'subtitles.vtt' || name === 'subtitles.srt')
+      || (names.length === 3 && !hasPlan)
+      || (hasPlan && names.filter(name => name === 'plan.json').length !== 1)) {
+    throw new DeskError('release_files', '发行清单须包含一份字幕、对应的审核报告，以及可选的可播范围清单');
   }
   const files: Manifest['files'] = {};
   for (const [name, value] of Object.entries(data)) {
@@ -83,6 +88,7 @@ export interface VerifiedBundle {
   cues: number;
   findings: number;
   decisions: number;
+  plan?: VerifiedPlan;
 }
 
 export function verifyBundle(path: string, expected?: string): VerifiedBundle {
@@ -119,9 +125,24 @@ export function verifyBundle(path: string, expected?: string): VerifiedBundle {
     throw new DeskError('release_vtt', 'WebVTT 缺少文本头');
   }
   const cues = parseSrt(format === 'vtt' ? subtitles.slice(8) : subtitles, 0);
+  const planWrapper = verified.has('plan.json')
+    ? parsePlanArtifact(verified.get('plan.json')!)
+    : undefined;
+  const plan = planWrapper
+    ? checkPlanArtifact(planWrapper, cues, manifest)
+    : undefined;
   const decisions = list(report.decisions, '发行审核决定', 4000);
   const request = identifier(report.request, '发行请求');
-  const derivedId = sha({ revision: manifest.revision, format, decisions, request });
+  const derivedId = planWrapper
+    ? sha({
+        revision: manifest.revision,
+        format,
+        decisions,
+        request,
+        notice: planWrapper.notice,
+        plan: planWrapper.plan,
+      })
+    : sha({ revision: manifest.revision, format, decisions, request });
   if (derivedId !== manifest.delivery) {
     throw new DeskError('release_identity', '报告与交付标识不符');
   }
@@ -136,5 +157,6 @@ export function verifyBundle(path: string, expected?: string): VerifiedBundle {
     cues: cues.length,
     findings: list(inspection.findings, '诊断条目', 200000).length,
     decisions: decisions.length,
+    ...(plan === undefined ? {} : { plan }),
   };
 }

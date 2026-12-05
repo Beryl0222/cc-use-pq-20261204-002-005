@@ -8,12 +8,14 @@ import { Dictionary } from '../language/dictionary.js';
 import { finding, rankFindings, type Finding } from '../language/findings.js';
 import { readProfile, type Profile } from '../language/profile.js';
 import { Readability } from '../language/readability.js';
+import { readNotice, type Notice } from '../restriction/notice.js';
 
 export interface Input {
   script: Script;
   track: Track;
   profile: Profile;
   anchors: Anchor[];
+  notice?: Notice;
 }
 
 export interface AlignmentRow {
@@ -47,7 +49,7 @@ export interface Revision {
 
 export function parseInput(value: unknown): Input {
   const row = fields(value, '审核材料');
-  exactKeys(row, ['script', 'track', 'profile', 'anchors'], '审核材料');
+  exactKeys(row, ['script', 'track', 'profile', 'anchors', 'restrictions', 'notice'], '审核材料');
   const script = readScript(row.script);
   const track = readTrack(row.track);
   const profile = readProfile(row.profile);
@@ -56,7 +58,15 @@ export function parseInput(value: unknown): Input {
     throw new DeskError('locale_mismatch', '发行配置语种与字幕轨不相符');
   }
   anchors.sort((a, b) => a.utterance.localeCompare(b.utterance, 'en') || a.cue.localeCompare(b.cue, 'en'));
-  return { script, track, profile, anchors };
+  const noticeValue = row.restrictions ?? row.notice;
+  const notice = noticeValue === undefined ? undefined : readNotice(noticeValue);
+  return {
+    script,
+    track,
+    profile,
+    anchors,
+    ...(notice === undefined ? {} : { notice }),
+  };
 }
 
 function alignmentFinding(row: AlignmentRow, minimum: number): Finding | undefined {

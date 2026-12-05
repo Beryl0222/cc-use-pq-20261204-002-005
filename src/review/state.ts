@@ -1,6 +1,10 @@
 import {
   DeskError, choice, exactKeys, fields, identifier, sha, text,
 } from '../episode/inputs.js';
+import { readNotice, type Notice } from '../restriction/notice.js';
+import {
+  assertPlanReady, buildPlan, findingExplainedByHole, type CutPlan,
+} from '../restriction/plan.js';
 import { parseInput, revision, type Revision } from './inspection.js';
 
 export interface Decision {
@@ -19,7 +23,8 @@ export interface Request {
 export type Operation =
   | { kind: 'replace'; data: unknown }
   | { kind: 'decide'; decision: Decision }
-  | { kind: 'deliver'; format: 'srt' | 'vtt' };
+  | { kind: 'notice'; notice: Notice }
+  | { kind: 'deliver'; format: 'srt' | 'vtt'; notice?: string };
 
 export interface Receipt {
   request: string;
@@ -36,6 +41,8 @@ export interface Delivery {
   format: 'srt' | 'vtt';
   decisions: Decision[];
   request: string;
+  notice?: string;
+  plan?: CutPlan;
 }
 
 export interface DeskState {
@@ -47,6 +54,8 @@ export interface DeskState {
   decisions: Decision[];
   deliveries: Delivery[];
   receipts: Receipt[];
+  notices: Notice[];
+  activeNotice: string | null;
 }
 
 export function emptyState(episode: string, locale: string): DeskState {
@@ -59,6 +68,8 @@ export function emptyState(episode: string, locale: string): DeskState {
     decisions: [],
     deliveries: [],
     receipts: [],
+    notices: [],
+    activeNotice: null,
   };
 }
 
@@ -75,11 +86,21 @@ export function readRequest(value: unknown): Request {
   const request = identifier(row.request, '请求标识');
   const expected = row.expected === null ? null : hexdigest(row.expected, '预期版本');
   const operation = fields(row.operation, '动作');
-  const kind = choice(operation.kind, ['replace', 'decide', 'deliver'], '动作类型');
+  const rawKind = choice(operation.kind,
+    ['replace', 'decide', 'deliver', 'notice', 'restrict', 'restriction', 'takedown', 'cut'],
+    '动作类型');
+  const kind: Operation['kind'] = rawKind === 'restrict' || rawKind === 'restriction'
+    || rawKind === 'takedown' || rawKind === 'cut'
+    ? 'notice'
+    : rawKind;
   switch (kind) {
     case 'replace':
       exactKeys(operation, ['kind', 'data'], '导入');
       return { request, expected, operation: { kind, data: operation.data } };
+    case 'notice': {
+      exactKeys(operation, ['kind', 'notice'], '平台限制通知');
+      return { request, expected, operation: { kind, notice: readNotice(operation.notice) } };
+    }
     case 'decide': {
       exactKeys(operation, ['kind', 'decision'], '审核');
       const decision = fields(operation.decision, '审核决定');
@@ -98,9 +119,18 @@ export function readRequest(value: unknown): Request {
         },
       };
     }
-    case 'deliver':
-      exactKeys(operation, ['kind', 'format'], '交付');
-      return { request, expected, operation: { kind, format: choice(operation.format, ['srt', 'vtt'], '交付格式') } };
+    case 'deliver': {
+      exactKeys(operation, ['kind', 'format', 'notice', 'plan', 'restriction', 'cut', 'range'], '交付');
+      const format = choice(operation.format, ['srt', 'vtt'], '交付格式');
+      const noticeValue = operation.notice ?? operation.plan ?? operation.restriction
+        ?? operation.cut ?? operation.range;
+      const notice = noticeValue === undefined ? undefined : identifier(noticeValue, '可播方案通知');
+      return {
+        request,
+        expected,
+        operation: { kind, format, ...(notice === undefined ? {} : { notice }) },
+      };
+    }
   }
 }
 
@@ -137,6 +167,21 @@ export function putDecision(state: DeskState, decision: Decision): void {
   state.decisions.sort((a, b) => a.finding.localeCompare(b.finding, 'en'));
 }
 
+function registerNotice(state: DeskState, notice: Notice): void {
+  const existing = state.notices.find(item => item.id === notice.id);
+  if (existing) {
+    if (sha(existing) !== sha(notice)) {
+      throw new DeskError('notice_exists', '通知标识 ' + notice.id + ' 已对应另一份平台限制通知');
+    }
+  } else {
+    if (state.notices.length >= 200) {
+      throw new DeskError('notice_capacity', '已达到单集平台通知上限');
+    }
+    state.notices.push(notice);
+  }
+  state.activeNotice = notice.id;
+}
+
 function putRevision(state: DeskState, data: unknown): void {
   const input = parseInput(data);
   if (input.script.episode !== state.episode || input.track.locale !== state.locale) {
@@ -151,24 +196,52 @@ function putRevision(state: DeskState, data: unknown): void {
   }
   state.revisions.push(revision(input, prior?.id ?? null));
   state.decisions = [];
+  if (input.notice) {
+    registerNotice(state, input.notice);
+  }
 }
 
-function putDelivery(state: DeskState, request: string, format: Delivery['format']): Delivery {
+function putDelivery(state: DeskState, request: string, format: Delivery['format'], noticeId?: string): Delivery {
   const version = current(state);
-  const pending = unresolved(state);
+  let plan: CutPlan | undefined;
+  const excused = new Set<string>();
+  if (noticeId !== undefined) {
+    const notice = state.notices.find(item => item.id === noticeId);
+    if (!notice) {
+      throw new DeskError('notice_missing', '工作区中找不到平台限制通知 ' + noticeId);
+    }
+    plan = buildPlan(version.input, notice);
+    assertPlanReady(plan);
+    for (const issue of version.inspection.findings) {
+      if (findingExplainedByHole(issue, plan)) {
+        excused.add(issue.id);
+      }
+    }
+  }
+  const pending = unresolved(state).filter(id => !excused.has(id));
   if (pending.length) {
     throw new DeskError('delivery_blocked', '还有 ' + pending.length + ' 个问题待处理');
+  }
+  if (noticeId === undefined || plan === undefined) {
+    const payload = {
+      revision: version.id,
+      format,
+      decisions: state.decisions,
+      request,
+    };
+    const delivery: Delivery = { ...payload, id: sha(payload) };
+    state.deliveries.push(delivery);
+    return delivery;
   }
   const payload = {
     revision: version.id,
     format,
     decisions: state.decisions,
     request,
+    notice: noticeId,
+    plan,
   };
-  const delivery: Delivery = {
-    ...payload,
-    id: sha(payload),
-  };
+  const delivery: Delivery = { ...payload, id: sha(payload) };
   state.deliveries.push(delivery);
   return delivery;
 }
@@ -201,11 +274,14 @@ export function transition(previous: DeskState, request: Request): Transition {
     case 'replace':
       putRevision(state, operation.data);
       break;
+    case 'notice':
+      registerNotice(state, operation.notice);
+      break;
     case 'decide':
       putDecision(state, operation.decision);
       break;
     case 'deliver':
-      delivery = putDelivery(state, request.request, operation.format);
+      delivery = putDelivery(state, request.request, operation.format, operation.notice);
       break;
   }
   state.generation = sha({ parent: previous.generation, digest });
